@@ -37,52 +37,31 @@ KOSMO_MEMBER_ROLE_NAME = "KoSMO Member"
 MOD_ROLE_NAME = "Mod"
 
 LOG_CHANNEL_NAME = "⮚︱logs❗"
-STATUS_CHANNEL_NAME = "✴︱status"
 TICKET_CATEGORY_NAME = "───🎫Tickets ───"
 
-# Channel where "KoSMOS Security" posts the "KoSMOS HUB — Authentication" embeds.
-# >>> CHANGE THIS to the real name of that channel <<<
+# Channel where "KoSMOS Security" posts the "KoSMOS HUB — Authentication" embeds
 AUTH_LOG_CHANNEL_NAME = "🟢kosmoactivation"
-AUTH_LOG_SCAN_LIMIT = 1000  # how many past auth messages are scanned for Roblox usernames
+AUTH_LOG_SCAN_LIMIT = 1000
 
-EXPIRY_CHECK_MINUTES = 1  # how often expired keys are removed
+EXPIRY_CHECK_MINUTES = 1
 
 GITHUB_ASSETS = "https://raw.githubusercontent.com/walx-x/kosmos-bot/refs/heads/main"
 LOGO_IMAGE_URL = f"{GITHUB_ASSETS}/kosmologo.png"
 BANNER_IMAGE_URL = f"{GITHUB_ASSETS}/kosmobanner.png"
 
-# Files that /file and /autofile can send (stored in the kosmos-bot repo)
+# Official Roblox Loadstring shown by "Get Loadstring"
+ROBLOX_LOADSTRING = (
+    'loadstring(game:HttpGet("https://raw.githubusercontent.com/walx-x/kosmoskeystxt/refs/heads/main/LoaderKoSMO"))()'
+)
+
+# Files available exclusively to Pro users (stored in the kosmos-bot repo)
 DOWNLOAD_REPO = "walx-x/kosmos-bot"
 DOWNLOAD_BRANCH = "main"
 DOWNLOAD_FILES = {
     "launcher": {"label": "launcher.exe", "path": "launcher.exe", "emoji": "🚀"},
     "zip": {"label": "KosmoLauncher.zip", "path": "KosmoLauncher.zip", "emoji": "📦"},
 }
-RANK_ORDER = {"standard": 0, "pro": 1, "vip": 2}
-MAX_DM_FILE_BYTES = 9 * 1024 * 1024  # bigger files are sent as a link only
-
-STATUS_CONFIG = {
-    "active": {
-        "title": "🟢 STATUS: ACTIVE",
-        "color": discord.Color.green(),
-        "image": f"{GITHUB_ASSETS}/active.png",
-    },
-    "updating": {
-        "title": "🟡 STATUS: UPDATING",
-        "color": discord.Color.gold(),
-        "image": f"{GITHUB_ASSETS}/updating.png",
-    },
-    "down": {
-        "title": "🔴 STATUS: DOWN",
-        "color": discord.Color.red(),
-        "image": f"{GITHUB_ASSETS}/down.png",
-    },
-    "patched": {
-        "title": "🔵 STATUS: PATCHED",
-        "color": discord.Color.blue(),
-        "image": f"{GITHUB_ASSETS}/patched.png",
-    },
-}
+MAX_DM_FILE_BYTES = 9 * 1024 * 1024
 
 
 # --- DURATION PARSER & HELPERS ---
@@ -90,9 +69,16 @@ class DurationError(Exception):
     pass
 
 
+def normalize_rank(rank: Optional[str]) -> str:
+    r = (rank or "").strip().lower()
+    if r == "pro":
+        return "Pro"
+    return "Standard"
+
+
 def parse_duration(text: str):
-    """Parse duration strings including minutes (m), hours (h), days (d), weeks (w), months (mo), years (y), or lifetime (lt)."""
-    text = text.strip().lower()
+    """Parse duration strings: m (minutes), h (hours), d (days), w (weeks), mo (months), y (years), lt (lifetime)."""
+    text = (text or "").strip().lower()
     if text in ("lt", "lifetime", "inf", "forever"):
         return "Lifetime", None
 
@@ -126,7 +112,7 @@ def parse_duration(text: str):
         expires_at = now + timedelta(days=val * 365)
     else:
         raise DurationError(
-            f"Unknown unit '{unit}'. Available units: m (minutes), h (hours), d (days), w (weeks), mo (months), y (years)."
+            f"Unknown unit '{unit}'. Available units: m, h, d, w, mo, y, lt."
         )
 
     return label, expires_at
@@ -137,28 +123,20 @@ def describe_duration(label: str) -> str:
 
 
 def is_expired(entry: dict, now_ts: float) -> bool:
+    if not isinstance(entry, dict):
+        return False
     ts = entry.get("expires_ts")
     if ts is None:
         return False
     return now_ts >= ts
 
 
-def duration_suggestions(current: str):
-    current = current.strip().lower()
-    suggestions = [
-        ("⚡ 5 Minutes (Testing)", "5m"),
-        ("⚡ 15 Minutes (Testing)", "15m"),
-        ("⏳ 1 Hour", "1h"),
-        ("⏳ 12 Hours", "12h"),
-        ("📅 1 Day", "1d"),
-        ("📅 7 Days", "7d"),
-        ("📅 1 Month", "1mo"),
-        ("📅 1 Year", "1y"),
-        ("♾️ Lifetime", "lt"),
-    ]
-    if not current:
-        return suggestions
-    return [s for s in suggestions if current in s[0].lower() or current in s[1].lower()]
+def is_hwid_bound(entry: dict) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    bound_flag = str(entry.get("hwid_bound", "")).strip().lower()
+    hwid_val = str(entry.get("hwid") or "").strip()
+    return bound_flag == "yes" or bool(hwid_val)
 
 
 # --- BOT CLASS & PERSISTENT HOOK ---
@@ -169,7 +147,6 @@ class KosmoBot(commands.Bot):
         intents.members = True
         super().__init__(command_prefix="!", intents=intents)
         self.http_session: Optional[aiohttp.ClientSession] = None
-        self.status_initialized = False
 
     async def setup_hook(self):
         self.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
@@ -178,6 +155,7 @@ class KosmoBot(commands.Bot):
         self.add_view(SupportPanelView())
         self.add_view(TicketControlView())
         self.add_view(KeyManagementView())
+        self.add_view(UserDashboardView())
 
         try:
             synced = await self.tree.sync()
@@ -196,49 +174,10 @@ class KosmoBot(commands.Bot):
 
     async def on_ready(self):
         print(f"[READY] Logged in as {self.user} ({self.user.id})")
-        if self.status_initialized:
-            return
-        self.status_initialized = True
-
-        for guild in self.guilds:
-            channel = discord.utils.get(guild.text_channels, name=STATUS_CHANNEL_NAME)
-            if not channel:
-                continue
-            try:
-                await remove_previous_status_messages(channel)
-                embed = discord.Embed(
-                    title="⚪ STATUS: UNKNOWN",
-                    description=(
-                        "No status has been set yet. Staff can use /status and choose **Active**,"
-                        " **Updating**, **Down**, or **Patched** to publish the current status."
-                    ),
-                    color=discord.Color.light_grey(),
-                )
-                embed.set_thumbnail(url=LOGO_IMAGE_URL)
-                embed.set_footer(text="Use /status to update this message")
-                await channel.send(embed=embed)
-            except Exception as e:
-                print(f"[STATUS INIT ERROR] {e}")
-
-        # Refresh the live key database once at startup (no-op if no channel is set)
         request_keylist_refresh()
 
 
 bot = KosmoBot()
-
-
-async def remove_previous_status_messages(channel: discord.TextChannel):
-    """Delete the bot's previous status post(s)."""
-    async for message in channel.history(limit=100):
-        if message.author == bot.user and message.embeds:
-            title = message.embeds[0].title or ""
-            if title.startswith(
-                ("🟢 STATUS:", "🟡 STATUS:", "🔴 STATUS:", "🔵 STATUS:", "⚪ STATUS:")
-            ):
-                try:
-                    await message.delete()
-                except discord.HTTPException as e:
-                    print(f"[STATUS DELETE ERROR] {e}")
 
 
 # --- PERMISSIONS ---
@@ -264,7 +203,7 @@ async def on_command_error(ctx: commands.Context, error: Exception):
     if isinstance(error, commands.CheckFailure):
         message = f"❌ {error}" if str(error) else "❌ You do not have permission to use this command!"
     elif isinstance(error, commands.MissingRequiredArgument):
-        message = f"❌ Missing argument: {error.param.name}. Usage: /{ctx.command.qualified_name} (or !{ctx.command.qualified_name} {ctx.command.signature})"
+        message = f"❌ Missing argument: {error.param.name}. Usage: /{ctx.command.qualified_name}"
     elif isinstance(error, (commands.BadArgument, commands.BadUnionArgument)):
         message = f"❌ Invalid argument. Usage: !{ctx.command.qualified_name} {ctx.command.signature}"
     elif isinstance(error, GitHubError):
@@ -393,7 +332,7 @@ async def modify_keys(mutator):
     return await modify_json(FILE_PATH, mutator)
 
 
-# --- KEY HELPERS ---
+# --- KEY & HWID HELPERS ---
 def generate_key_string(existing) -> str:
     chars = string.ascii_uppercase + string.digits
     while True:
@@ -407,8 +346,9 @@ async def create_key(
     rank: str = "Standard",
     owner: Union[discord.abc.User, str, None] = None,
 ):
-    """Create a key. `owner` = who the key is for (Discord user, plain text, or None)."""
+    """Create a key with custom duration and plan (Standard or Pro)."""
     label, expires_at = parse_duration(duration_text)
+    clean_rank = normalize_rank(rank)
 
     owner_id = getattr(owner, "id", None)
     if owner is None:
@@ -422,8 +362,9 @@ async def create_key(
         key = generate_key_string(keys)
         keys[key] = {
             "hwid": None,
+            "hwid_bound": "no",
             "used": False,
-            "rank": rank,
+            "rank": clean_rank,
             "duration": label,
             "owner_id": owner_id,
             "owner_name": owner_name,
@@ -435,9 +376,76 @@ async def create_key(
 
     key = await modify_keys(mutator)
     request_keylist_refresh()
-    if owner_id:
-        schedule_autofile(owner_id, rank)
+    if owner_id and clean_rank == "Pro":
+        schedule_autofile(owner_id, clean_rank)
     return key, label, expires_at
+
+
+async def bind_hwid_to_key(
+    license_key: str, hwid: str, roblox_username: Optional[str] = None
+) -> str:
+    """Bind HWID to key on GitHub when injected. Sets used=True and hwid_bound='yes'."""
+    license_key = (license_key or "").strip()
+    hwid = (hwid or "").strip()
+    if not license_key or not hwid:
+        return "invalid"
+
+    def mutator(keys):
+        if license_key not in keys or not isinstance(keys[license_key], dict):
+            return False, "not_found"
+
+        entry = keys[license_key]
+        existing_hwid = str(entry.get("hwid") or "").strip()
+        changed = False
+
+        if not existing_hwid:
+            entry["hwid"] = hwid
+            entry["hwid_bound"] = "yes"
+            entry["used"] = True
+            entry["bound_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            changed = True
+            status = "bound"
+        elif existing_hwid == hwid:
+            if entry.get("hwid_bound") != "yes" or not entry.get("used"):
+                entry["hwid_bound"] = "yes"
+                entry["used"] = True
+                changed = True
+            status = "already_same"
+        else:
+            status = "mismatch"
+
+        if roblox_username:
+            usernames = list(entry.get("roblox_usernames") or [])
+            if not any(u.lower() == roblox_username.lower() for u in usernames):
+                usernames.append(roblox_username)
+                entry["roblox_usernames"] = usernames
+                entry["roblox_username"] = roblox_username
+                changed = True
+
+        return changed, status
+
+    return await modify_keys(mutator)
+
+
+async def reset_key_hwid(license_key: str) -> str:
+    """Reset HWID for a given key on GitHub."""
+    license_key = (license_key or "").strip()
+
+    def mutator(keys):
+        if license_key not in keys or not isinstance(keys[license_key], dict):
+            return False, "not_found"
+
+        entry = keys[license_key]
+        if not is_hwid_bound(entry) and not entry.get("used"):
+            return False, "already_reset"
+
+        entry["hwid"] = None
+        entry["hwid_bound"] = "no"
+        entry["used"] = False
+        entry["last_reset_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        return True, "reset"
+
+    return await modify_keys(mutator)
 
 
 def expiry_text(entry: dict, style: str = "R") -> str:
@@ -474,7 +482,6 @@ async def dm_creator(
     label: str,
     expires_at: Optional[datetime],
 ):
-    """DM the staff member who created the key: which key, and who it is for."""
     if isinstance(target, str):
         target_text = target
     elif target is not None:
@@ -489,7 +496,7 @@ async def dm_creator(
     )
     embed.add_field(name="🔑 Key", value=f"`{key}`", inline=False)
     embed.add_field(name="👤 For", value=target_text, inline=False)
-    embed.add_field(name="👑 Rank", value=f"**{rank}**", inline=True)
+    embed.add_field(name="👑 Plan", value=f"**{rank}**", inline=True)
     embed.add_field(
         name="⏳ Duration",
         value="♾️ **Lifetime**"
@@ -515,7 +522,7 @@ async def expire_keys_loop():
         print(f"[EXPIRY] Removed {len(removed)} expired key(s): {', '.join(removed)}")
         embed = discord.Embed(
             title="⌛ Expired Keys Removed",
-            description="\n".join(f"{k}" for k in removed[:50])
+            description="\n".join(f"`{k}`" for k in removed[:50])
             + (f"\n…and {len(removed) - 50} more" if len(removed) > 50 else ""),
             color=discord.Color.orange(),
         )
@@ -528,7 +535,7 @@ async def _before_expire_loop():
     await bot.wait_until_ready()
 
 
-# --- LIVE KEY DATABASE (keylist channel) ---
+# --- LIVE KEY DATABASE & AUTH LOG LISTENER ---
 _keylist_lock = asyncio.Lock()
 _bg_tasks: set = set()
 _known_auth_pairs: set = set()
@@ -539,13 +546,16 @@ def _clean_field(value: str) -> str:
 
 
 def extract_auth_fields(embed: discord.Embed):
-    """Return (license_key, roblox_username) from a 'KoSMOS HUB — Authentication' embed."""
+    """Return (license_key, roblox_username, hwid) from 'KoSMOS HUB — Authentication' embed."""
     fields = {f.name.strip().lower(): _clean_field(f.value) for f in embed.fields}
-    return fields.get("license key"), fields.get("roblox username")
+    return (
+        fields.get("license key"),
+        fields.get("roblox username"),
+        fields.get("hwid"),
+    )
 
 
 async def get_roblox_usernames(guild: discord.Guild) -> Dict[str, List[str]]:
-    """Map license key -> list of unique Roblox usernames, read from the auth log channel."""
     result: Dict[str, List[str]] = {}
     channel = discord.utils.get(guild.text_channels, name=AUTH_LOG_CHANNEL_NAME)
     if not channel:
@@ -553,7 +563,7 @@ async def get_roblox_usernames(guild: discord.Guild) -> Dict[str, List[str]]:
     try:
         async for message in channel.history(limit=AUTH_LOG_SCAN_LIMIT, oldest_first=False):
             for embed in message.embeds:
-                key, username = extract_auth_fields(embed)
+                key, username, _ = extract_auth_fields(embed)
                 if key and username:
                     result.setdefault(key, []).append(username)
     except Exception as e:
@@ -594,11 +604,11 @@ def build_keylist_embeds(keys: dict, roblox_map: Dict[str, List[str]]) -> List[d
     blocks = []
     for k, v in keys.items():
         v = v if isinstance(v, dict) else {}
+        hwid_status = "🔒 HWID: Yes" if is_hwid_bound(v) else "🔓 HWID: No"
         status = "🔴 Used" if v.get("used") else "🟢 Available"
-        rank = v.get("rank", "Standard")
+        rank = normalize_rank(v.get("rank", "Standard"))
 
         names = list(roblox_map.get(k, []))
-        # also support usernames saved directly in the keys file, if any
         if v.get("roblox_username"):
             names.append(str(v["roblox_username"]))
         for extra in v.get("roblox_usernames", []) or []:
@@ -607,7 +617,7 @@ def build_keylist_embeds(keys: dict, roblox_map: Dict[str, List[str]]) -> List[d
         roblox = ", ".join(f"`{n}`" for n in names) if names else "—"
 
         blocks.append(
-            f"`{k}` | 👑 **{rank}** | {status} | {expiry_text(v)}\n"
+            f"`{k}` | 👑 **{rank}** | {status} | {hwid_status} | {expiry_text(v)}\n"
             f"↳ 👤 {owner_text(v)} | 🎮 {roblox}"
         )
 
@@ -634,7 +644,6 @@ def build_keylist_embeds(keys: dict, roblox_map: Dict[str, List[str]]) -> List[d
 
 
 async def refresh_keylist():
-    """Rebuild the key database embed(s) in the configured channel (edits existing messages)."""
     async with _keylist_lock:
         cfg, _ = await _fetch_json(CONFIG_FILE_PATH)
         channel_id = cfg.get("keylist_channel_id")
@@ -691,7 +700,6 @@ async def _safe_refresh():
 
 
 def request_keylist_refresh():
-    """Fire-and-forget refresh of the key database embed."""
     try:
         task = asyncio.get_running_loop().create_task(_safe_refresh())
     except RuntimeError:
@@ -702,34 +710,53 @@ def request_keylist_refresh():
 
 @bot.listen("on_message")
 async def auth_log_listener(message: discord.Message):
-    """When a new auth log arrives, update the Roblox usernames in the key database."""
+    """When a new auth log arrives from Roblox, bind HWID ('yes') on GitHub and update keylist."""
     if not message.guild or not message.embeds:
         return
     if getattr(message.channel, "name", None) != AUTH_LOG_CHANNEL_NAME:
         return
-    new_pair = False
+
+    updated_any = False
     for embed in message.embeds:
-        key, username = extract_auth_fields(embed)
-        if key and username:
+        key, username, hwid = extract_auth_fields(embed)
+        if not key:
+            continue
+
+        if hwid:
+            try:
+                bind_res = await bind_hwid_to_key(key, hwid, username)
+                if bind_res == "bound":
+                    updated_any = True
+                    log_embed = discord.Embed(
+                        title="🔒 HWID Bound to Key",
+                        description=(
+                            f"**Key:** `{key}`\n"
+                            f"**HWID:** `{hwid}`\n"
+                            f"**HWID Status:** `yes`\n"
+                            f"**Roblox User:** `{username or 'Unknown'}`"
+                        ),
+                        color=discord.Color.green(),
+                    )
+                    await send_to_log_channels(log_embed)
+            except GitHubError as e:
+                print(f"[HWID BIND ERROR] {e}")
+
+        if username:
             pair = (key, username.lower())
             if pair not in _known_auth_pairs:
                 _known_auth_pairs.add(pair)
-                new_pair = True
-    if new_pair:
+                updated_any = True
+
+    if updated_any:
         request_keylist_refresh()
 
 
-# --- FILE DOWNLOADS (/file, /autofile) ---
-def rank_value(rank) -> int:
-    return RANK_ORDER.get(str(rank or "").strip().lower(), 0)
-
-
+# --- PRO-ONLY FILE DOWNLOADS (/file, /autofile, & Panel Button) ---
 def download_url(path: str) -> str:
     return f"https://raw.githubusercontent.com/{DOWNLOAD_REPO}/refs/heads/{DOWNLOAD_BRANCH}/{quote(path)}"
 
 
 async def fetch_file_bytes(path: str) -> Optional[bytes]:
-    """Download a file from the repo. Returns None if unavailable or too big for a DM."""
     timeout = aiohttp.ClientTimeout(total=60)
     attempts = [(download_url(path), {}, {})]
     if GITHUB_TOKEN:
@@ -757,18 +784,16 @@ async def fetch_file_bytes(path: str) -> Optional[bytes]:
 
 
 async def send_file_dm(user: discord.abc.User, file_key: str, method: str = "link") -> str:
-    """DM a file to `user`. method = 'link' (download button) or 'file' (attachment + button).
-    Returns what was actually sent: 'file' or 'link'. Raises discord.Forbidden if DMs are closed."""
     info = DOWNLOAD_FILES[file_key]
     url = download_url(info["path"])
 
     embed = discord.Embed(
-        title=f"{info['emoji']} KoSMO — {info['label']}",
-        description="Your download is ready. Use the button below to get the file.",
+        title=f"{info['emoji']} Pro Download — {info['label']}",
+        description="Your Pro download is ready. Use the button below to get the file.",
         color=discord.Color.purple(),
     )
     embed.set_thumbnail(url=LOGO_IMAGE_URL)
-    embed.set_footer(text="KoSMO Hub • Official Download")
+    embed.set_footer(text="KoSMO Hub • Pro Exclusive Download")
 
     view = View()
     view.add_item(Button(label="Download", style=discord.ButtonStyle.link, url=url, emoji="⬇️"))
@@ -795,37 +820,39 @@ async def get_user_by_id(user_id: int) -> Optional[discord.User]:
         return None
 
 
-async def broadcast_file(file_key: str, method: str, min_rank: str):
-    """Send the file to every key owner whose key rank is >= min_rank (one DM per person)."""
+async def broadcast_pro_file(file_key: str, method: str):
+    """Send the file exclusively to every Pro key owner (one DM per person)."""
     keys = await read_keys()
+    now_ts = datetime.now(timezone.utc).timestamp()
     owner_ids = {
         int(v["owner_id"])
         for v in keys.values()
         if isinstance(v, dict)
         and v.get("owner_id")
-        and rank_value(v.get("rank")) >= rank_value(min_rank)
+        and not is_expired(v, now_ts)
+        and normalize_rank(v.get("rank")) == "Pro"
     }
     sent = failed = 0
     for uid in owner_ids:
         user = await get_user_by_id(uid)
         try:
             if user is None:
-                raise discord.NotFound
+                raise ValueError("User not found")
             await send_file_dm(user, file_key, method)
             sent += 1
         except Exception:
             failed += 1
-        await asyncio.sleep(1)  # stay well under Discord rate limits
+        await asyncio.sleep(1)
     return sent, failed
 
 
 async def _autofile_task(owner_id: int, rank: str):
     try:
+        if normalize_rank(rank) != "Pro":
+            return
         cfg, _ = await _fetch_json(CONFIG_FILE_PATH)
         file_key = cfg.get("autofile_file")
         if file_key not in DOWNLOAD_FILES:
-            return
-        if rank_value(rank) < rank_value(cfg.get("autofile_min_rank", "Standard")):
             return
         user = await get_user_by_id(owner_id)
         if user:
@@ -835,13 +862,373 @@ async def _autofile_task(owner_id: int, rank: str):
 
 
 def schedule_autofile(owner_id: int, rank: str):
-    """If /autofile is on and this key's rank qualifies, DM the file to the key owner."""
+    """If /autofile is enabled, automatically DM the file to new Pro key owners."""
+    if normalize_rank(rank) != "Pro":
+        return
     try:
         task = asyncio.get_running_loop().create_task(_autofile_task(owner_id, rank))
     except RuntimeError:
         return
     _bg_tasks.add(task)
     task.add_done_callback(_bg_tasks.discard)
+
+
+# --- USER DASHBOARD PANEL (GET LOADSTRING | GET FILE | RESET HWID | REDEEM ROLES) ---
+def get_user_keys(keys_data: dict, user_id: int) -> Dict[str, dict]:
+    now_ts = datetime.now(timezone.utc).timestamp()
+    found = {}
+    for k, v in keys_data.items():
+        if not isinstance(v, dict):
+            continue
+        if is_expired(v, now_ts):
+            continue
+        if str(v.get("owner_id") or "") == str(user_id):
+            found[k] = v
+    return found
+
+
+def user_has_pro(user: discord.abc.User, keys_data: dict) -> bool:
+    if is_staff_user(user):
+        return True
+    user_keys = get_user_keys(keys_data, user.id)
+    if any(normalize_rank(v.get("rank")) == "Pro" for v in user_keys.values()):
+        return True
+    if isinstance(user, discord.Member):
+        if any(r.name.strip().lower() == "pro" for r in user.roles):
+            return True
+    return False
+
+
+async def assign_customer_roles(member: discord.Member, ranks: List[str]) -> List[str]:
+    """Assign KoSMO Member + Standard/Pro role(s) and remove Visitor."""
+    guild = member.guild
+    added_names = []
+
+    target_role_names = {KOSMO_MEMBER_ROLE_NAME}
+    for r in ranks:
+        target_role_names.add(normalize_rank(r))
+
+    roles_to_add = []
+    for role_name in target_role_names:
+        role = discord.utils.find(
+            lambda r: r.name.lower() == role_name.lower(), guild.roles
+        )
+        if role and role not in member.roles:
+            roles_to_add.append(role)
+            added_names.append(role.name)
+
+    if roles_to_add:
+        await member.add_roles(*roles_to_add, reason="KoSMO Role Redemption")
+
+    visitor_role = discord.utils.find(
+        lambda r: r.name.lower() == VISITOR_ROLE_NAME.lower(), guild.roles
+    )
+    if visitor_role and visitor_role in member.roles:
+        try:
+            await member.remove_roles(visitor_role, reason="KoSMO Role Redemption")
+        except Exception:
+            pass
+
+    return added_names
+
+
+class ResetHwidSelect(Select):
+    def __init__(self, user_keys: Dict[str, dict]):
+        options = [
+            discord.SelectOption(
+                label=k,
+                value=k,
+                description=f"{normalize_rank(v.get('rank'))} • HWID: {'Yes' if is_hwid_bound(v) else 'No'}",
+            )
+            for k, v in list(user_keys.items())[:25]
+        ]
+        super().__init__(placeholder="Select the key to reset HWID...", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        selected_key = self.values[0]
+        try:
+            res = await reset_key_hwid(selected_key)
+        except GitHubError as e:
+            await interaction.followup.send(f"❌ GitHub error: {e}", ephemeral=True)
+            return
+
+        if res == "reset":
+            request_keylist_refresh()
+            log_embed = discord.Embed(
+                title="🔄 User HWID Reset",
+                description=f"**User:** {interaction.user.mention} (`{interaction.user.name}`)\n**Key:** `{selected_key}`",
+                color=discord.Color.blue(),
+            )
+            await send_to_log_channels(log_embed)
+            await interaction.followup.send(
+                f"✅ HWID successfully reset for `{selected_key}`!\nYour next injection will bind to your new device.",
+                ephemeral=True,
+            )
+        elif res == "already_reset":
+            await interaction.followup.send(
+                f"ℹ️ Key `{selected_key}` does not have an HWID bound yet.", ephemeral=True
+            )
+        else:
+            await interaction.followup.send("❌ Key not found.", ephemeral=True)
+
+
+class RedeemKeyModal(Modal, title="Redeem Your License Key"):
+    key_input = TextInput(
+        label="License Key",
+        placeholder="KoSMO-XXXX-XXXX",
+        min_length=6,
+        max_length=40,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        entered_key = self.key_input.value.strip()
+
+        def mutator(keys):
+            if entered_key not in keys or not isinstance(keys[entered_key], dict):
+                return False, ("not_found", None)
+            entry = keys[entered_key]
+            now_ts = datetime.now(timezone.utc).timestamp()
+            if is_expired(entry, now_ts):
+                return False, ("expired", None)
+
+            existing_owner = entry.get("owner_id")
+            if existing_owner and str(existing_owner) != str(interaction.user.id):
+                return False, ("taken", None)
+
+            entry["owner_id"] = interaction.user.id
+            entry["owner_name"] = interaction.user.name
+            return True, ("ok", normalize_rank(entry.get("rank")))
+
+        try:
+            status, rank = await modify_keys(mutator)
+        except GitHubError as e:
+            await interaction.followup.send(f"❌ GitHub error: {e}", ephemeral=True)
+            return
+
+        if status == "not_found":
+            await interaction.followup.send("❌ Invalid or non-existent key!", ephemeral=True)
+            return
+        if status == "expired":
+            await interaction.followup.send("❌ This key has expired.", ephemeral=True)
+            return
+        if status == "taken":
+            await interaction.followup.send(
+                "❌ This key is already linked to another Discord account!", ephemeral=True
+            )
+            return
+
+        request_keylist_refresh()
+        if isinstance(interaction.user, discord.Member):
+            try:
+                added = await assign_customer_roles(interaction.user, [rank])
+                roles_msg = (
+                    f"Assigned roles: {', '.join(f'**{r}**' for r in added)}"
+                    if added
+                    else f"You already have the **{rank}** and **{KOSMO_MEMBER_ROLE_NAME}** roles!"
+                )
+            except discord.Forbidden:
+                roles_msg = "⚠️ Key linked, but I lack permissions to assign roles. Contact staff!"
+        else:
+            roles_msg = "Key linked to your account!"
+
+        await interaction.followup.send(
+            f"✅ Key `{entered_key}` (**{rank}**) redeemed!\n{roles_msg}", ephemeral=True
+        )
+
+
+class UserDashboardView(View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Get Loadstring",
+        style=discord.ButtonStyle.blurple,
+        custom_id="btn_panel_get_loadstring",
+        emoji="📜",
+    )
+    async def get_loadstring_button(self, interaction: discord.Interaction, button: Button):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            keys_data = await read_keys(max_age=5)
+        except GitHubError as e:
+            await interaction.followup.send(f"❌ GitHub error: {e}", ephemeral=True)
+            return
+
+        user_keys = get_user_keys(keys_data, interaction.user.id)
+        has_buyer_role = isinstance(interaction.user, discord.Member) and any(
+            r.name.lower() in (KOSMO_MEMBER_ROLE_NAME.lower(), "standard", "pro")
+            for r in interaction.user.roles
+        )
+
+        if not user_keys and not has_buyer_role and not is_staff_user(interaction.user):
+            await interaction.followup.send(
+                "❌ You don't have an active license key! Purchase **Standard ($4)** or **Pro ($10)** to get access.",
+                ephemeral=True,
+            )
+            return
+
+        embed = discord.Embed(
+            title="📜 Official Loadstring",
+            description=(
+                "Copy and execute the script below in your Roblox executor:\n"
+                f"```lua\n{ROBLOX_LOADSTRING}\n```"
+            ),
+            color=discord.Color.blurple(),
+        )
+        if user_keys:
+            lines = []
+            for k, v in user_keys.items():
+                rk = normalize_rank(v.get("rank"))
+                hw = "🔒 Bound (`Yes`)" if is_hwid_bound(v) else "🔓 Unbound (`No`)"
+                lines.append(f"`{k}` — **{rk}** • {hw}")
+            embed.add_field(name="🔑 Your License Key(s)", value="\n".join(lines), inline=False)
+
+        embed.set_footer(text="Auto-login activates automatically once your HWID is bound")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @discord.ui.button(
+        label="Get File",
+        style=discord.ButtonStyle.primary,
+        custom_id="btn_panel_get_file",
+        emoji="📦",
+    )
+    async def get_file_button(self, interaction: discord.Interaction, button: Button):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            keys_data = await read_keys(max_age=5)
+        except GitHubError as e:
+            await interaction.followup.send(f"❌ GitHub error: {e}", ephemeral=True)
+            return
+
+        if not user_has_pro(interaction.user, keys_data):
+            await interaction.followup.send(
+                "❌ File downloads are exclusive to **Pro ($10 Lifetime)** subscribers!",
+                ephemeral=True,
+            )
+            return
+
+        embed = discord.Embed(
+            title="📦 Pro Exclusive Files",
+            description="Select a file below to download it directly:",
+            color=discord.Color.purple(),
+        )
+        embed.set_thumbnail(url=LOGO_IMAGE_URL)
+        embed.set_footer(text="Pro Subscription • Exclusive Downloads")
+
+        download_view = View()
+        for info in DOWNLOAD_FILES.values():
+            download_view.add_item(
+                Button(
+                    label=f"Download {info['label']}",
+                    style=discord.ButtonStyle.link,
+                    url=download_url(info["path"]),
+                    emoji=info["emoji"],
+                )
+            )
+
+        await interaction.followup.send(embed=embed, view=download_view, ephemeral=True)
+
+    @discord.ui.button(
+        label="Reset HWID",
+        style=discord.ButtonStyle.secondary,
+        custom_id="btn_panel_reset_hwid",
+        emoji="🔄",
+    )
+    async def reset_hwid_button(self, interaction: discord.Interaction, button: Button):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            keys_data = await read_keys()
+        except GitHubError as e:
+            await interaction.followup.send(f"❌ GitHub error: {e}", ephemeral=True)
+            return
+
+        user_keys = get_user_keys(keys_data, interaction.user.id)
+        if not user_keys:
+            await interaction.followup.send(
+                "❌ No active key found linked to your Discord account. Use **Redeem Roles** first or open a support ticket.",
+                ephemeral=True,
+            )
+            return
+
+        if len(user_keys) == 1:
+            only_key = next(iter(user_keys.keys()))
+            try:
+                res = await reset_key_hwid(only_key)
+            except GitHubError as e:
+                await interaction.followup.send(f"❌ GitHub error: {e}", ephemeral=True)
+                return
+
+            if res == "reset":
+                request_keylist_refresh()
+                log_embed = discord.Embed(
+                    title="🔄 User HWID Reset",
+                    description=f"**User:** {interaction.user.mention} (`{interaction.user.name}`)\n**Key:** `{only_key}`",
+                    color=discord.Color.blue(),
+                )
+                await send_to_log_channels(log_embed)
+                await interaction.followup.send(
+                    f"✅ HWID reset for `{only_key}`!\nNext time you inject, your new device HWID will be registered automatically.",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.followup.send(
+                    f"ℹ️ Your key `{only_key}` does not have an HWID bound yet.",
+                    ephemeral=True,
+                )
+            return
+
+        view = View(timeout=60)
+        view.add_item(ResetHwidSelect(user_keys))
+        await interaction.followup.send(
+            "Select which key you want to reset:", view=view, ephemeral=True
+        )
+
+    @discord.ui.button(
+        label="Redeem Roles",
+        style=discord.ButtonStyle.green,
+        custom_id="btn_panel_redeem_roles",
+        emoji="🎭",
+    )
+    async def redeem_roles_button(self, interaction: discord.Interaction, button: Button):
+        try:
+            keys_data = await read_keys(max_age=5)
+        except GitHubError as e:
+            await interaction.response.send_message(f"❌ GitHub error: {e}", ephemeral=True)
+            return
+
+        user_keys = get_user_keys(keys_data, interaction.user.id)
+        if not user_keys:
+            await interaction.response.send_modal(RedeemKeyModal())
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        ranks = [normalize_rank(v.get("rank")) for v in user_keys.values()]
+
+        if not isinstance(interaction.user, discord.Member):
+            await interaction.followup.send("❌ Use this button inside the server.", ephemeral=True)
+            return
+
+        try:
+            added = await assign_customer_roles(interaction.user, ranks)
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "❌ I don't have permission to assign roles. Please contact staff!",
+                ephemeral=True,
+            )
+            return
+
+        if added:
+            await interaction.followup.send(
+                f"✅ Roles redeemed! Added: {', '.join(f'**{r}**' for r in added)}",
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(
+                "✅ You already have all roles matching your subscription!",
+                ephemeral=True,
+            )
 
 
 # --- TICKET SYSTEM VIEWS & SELECTS ---
@@ -969,37 +1356,19 @@ class PlanSelectEphemeral(Select):
     def __init__(self):
         options = [
             discord.SelectOption(
-                label="KoSMO STANDARD — 1 Week (€1.49)",
-                value="STANDARD 1 Week (€1.49)",
+                label="STANDARD — Lifetime ($4)",
+                value="STANDARD — Lifetime ($4)",
+                description="Lifetime access to Standard features",
                 emoji="⚙️",
             ),
             discord.SelectOption(
-                label="KoSMO STANDARD — 1 Month (€2.99)",
-                value="STANDARD 1 Month (€2.99)",
-                emoji="⚙️",
-            ),
-            discord.SelectOption(
-                label="KoSMO STANDARD — Lifetime (€4.99)",
-                value="STANDARD Lifetime (€4.99)",
-                emoji="⚙️",
-            ),
-            discord.SelectOption(
-                label="KoSMO PRO — 1 Week (€6.99)", value="PRO 1 Week (€6.99)", emoji="🚀"
-            ),
-            discord.SelectOption(
-                label="KoSMO PRO — 1 Month (€7.99)", value="PRO 1 Month (€7.99)", emoji="🚀"
-            ),
-            discord.SelectOption(
-                label="KoSMO PRO — Lifetime (€11.99)", value="PRO Lifetime (€11.99)", emoji="🚀"
-            ),
-            discord.SelectOption(
-                label="KoSMO VIP — 1 Month (€14.99)", value="VIP 1 Month (€14.99)", emoji="👑"
-            ),
-            discord.SelectOption(
-                label="KoSMO VIP — Lifetime (€24.99)", value="VIP Lifetime (€24.99)", emoji="👑"
+                label="PRO — Lifetime ($10)",
+                value="PRO — Lifetime ($10)",
+                description="Lifetime access to all Pro features & exclusive files",
+                emoji="🚀",
             ),
         ]
-        super().__init__(placeholder="Select the plan you want to buy...", options=options)
+        super().__init__(placeholder="Select your Lifetime subscription...", options=options)
 
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
@@ -1014,7 +1383,7 @@ class PlanSelectEphemeral(Select):
         )
 
         buy_embed = discord.Embed(
-            title="🚀 KoSMO — Purchase Hub",
+            title="🚀 Purchase Hub",
             description=(
                 "Thank you for choosing us!\n\n"
                 "**Accepted Payment Methods:**\n"
@@ -1028,13 +1397,13 @@ class PlanSelectEphemeral(Select):
             ),
             color=discord.Color.purple(),
         )
-        buy_embed.set_footer(text="KoSMO Hub • Fast, Automated & Secure Delivery")
+        buy_embed.set_footer(text="Fast, Automated & Secure Delivery")
 
         order_details_embed = discord.Embed(
             title="🛒 User Order Details", color=discord.Color.green()
         )
         order_details_embed.add_field(
-            name="Selected Plan", value=f"{self.values[0]}", inline=False
+            name="Selected Plan", value=f"**{self.values[0]}**", inline=False
         )
 
         await ticket_channel.send(
@@ -1062,7 +1431,7 @@ class TicketPanelView(View):
     )
     async def buy_ticket_button(self, interaction: discord.Interaction, button: Button):
         await interaction.response.send_message(
-            content="🛒 Please select your preferred plan below:",
+            content="🛒 Please select your preferred Lifetime plan below:",
             view=PlanStepView(),
             ephemeral=True,
         )
@@ -1091,7 +1460,7 @@ class SupportPanelView(View):
         )
 
         support_embed = discord.Embed(
-            title="🛠️ KoSMO — Support Center",
+            title="🛠️ Support Center",
             description=(
                 f"Welcome {user.mention}!\n\n"
                 "Please describe your issue in detail so our support team can assist you as fast"
@@ -1104,7 +1473,7 @@ class SupportPanelView(View):
             ),
             color=discord.Color.blue(),
         )
-        support_embed.set_footer(text="KoSMO Hub • Official Technical Support")
+        support_embed.set_footer(text="Official Technical Support")
 
         await ticket_channel.send(
             content=f"Welcome {user.mention}! {mod_role.mention if mod_role else ''}",
@@ -1121,9 +1490,7 @@ class DeleteKeySelect(Select):
                 label=k,
                 value=k,
                 description=(
-                    "Lifetime"
-                    if (v or {}).get("expires_ts") is None
-                    else f"{describe_duration((v or {}).get('duration', ''))} key"
+                    f"{normalize_rank((v or {}).get('rank'))} • HWID: {'Yes' if is_hwid_bound(v or {}) else 'No'}"
                 )[:100],
             )
             for k, v in list(keys_data.items())[:25]
@@ -1156,16 +1523,15 @@ class DeleteKeySelect(Select):
         if deleted:
             request_keylist_refresh()
             await interaction.followup.send(
-                f"🗑️ Key {key_to_delete} successfully deleted!", ephemeral=True
+                f"🗑️ Key `{key_to_delete}` successfully deleted!", ephemeral=True
             )
         else:
             await interaction.followup.send(
-                f"❌ Key {key_to_delete} no longer exists.", ephemeral=True
+                f"❌ Key `{key_to_delete}` no longer exists.", ephemeral=True
             )
 
 
 def resolve_owner(guild: Optional[discord.Guild], text: str) -> Union[discord.Member, str, None]:
-    """Turn the 'For' text (Discord ID / username / free text) into a Member when possible."""
     text = (text or "").strip().lstrip("@")
     if not text:
         return None
@@ -1181,17 +1547,16 @@ def resolve_owner(guild: Optional[discord.Guild], text: str) -> Union[discord.Me
 class CreateKeyModal(Modal, title="Create Key"):
     duration = TextInput(
         label="Duration (lt, 5m, 1h, 7d, 1mo, 1y)",
-        placeholder="lt, 5m, 1h, 7d, 1mo ...",
-        default="lt",
+        placeholder="e.g. lt, 5m, 1h, 7d, 1mo...",
         min_length=1,
         max_length=12,
     )
     rank = TextInput(
-        label="Rank (Standard, Pro, VIP)",
-        placeholder="Standard / Pro / VIP",
+        label="Plan (Standard or Pro)",
+        placeholder="Standard or Pro",
         default="Standard",
-        min_length=2,
-        max_length=20,
+        min_length=3,
+        max_length=15,
     )
     owner = TextInput(
         label="For (Discord username or ID)",
@@ -1209,10 +1574,11 @@ class CreateKeyModal(Modal, title="Create Key"):
         await interaction.response.defer(ephemeral=True)
 
         target = resolve_owner(interaction.guild, self.owner.value)
+        clean_rank = normalize_rank(self.rank.value)
 
         try:
             key, label, expires_at = await create_key(
-                self.duration.value, self.rank.value, owner=target
+                self.duration.value, clean_rank, owner=target
             )
         except DurationError as e:
             await interaction.followup.send(f"❌ {e}", ephemeral=True)
@@ -1234,10 +1600,10 @@ class CreateKeyModal(Modal, title="Create Key"):
             else (f"\n👤 **For:** `{target}`" if target else "")
         )
         await interaction.followup.send(
-            f"🔑 **New Key Created:** {key}\n👑 **Rank:** {self.rank.value}\n{expiry_line}{for_line}",
+            f"🔑 **New Key Created:** `{key}`\n👑 **Plan:** {clean_rank}\n{expiry_line}{for_line}",
             ephemeral=True,
         )
-        await dm_creator(interaction.user, target, key, self.rank.value, label, expires_at)
+        await dm_creator(interaction.user, target, key, clean_rank, label, expires_at)
 
 
 class KeyManagementView(View):
@@ -1300,64 +1666,29 @@ async def finish_panel_command(ctx: commands.Context):
 
 
 @bot.hybrid_command(
-    name="status", description="Update the software status in the status channel"
-)
-@app_commands.describe(state="The new software status")
-@app_commands.choices(
-    state=[
-        app_commands.Choice(name="🟢 Active", value="active"),
-        app_commands.Choice(name="🟡 Updating", value="updating"),
-        app_commands.Choice(name="🔴 Down", value="down"),
-        app_commands.Choice(name="🔵 Patched", value="patched"),
-    ]
+    name="panel",
+    description="Send the user control panel (Get Loadstring, Get File, Reset HWID, Redeem Roles)",
 )
 @staff_only()
-async def status_command(ctx: commands.Context, state: str):
+async def user_panel_command(ctx: commands.Context):
     await ctx.defer(ephemeral=True)
-    if state.lower() not in STATUS_CONFIG:
-        await ctx.send(
-            "❌ Correct usage: /status or !status active|updating|down|patched",
-            ephemeral=True,
-            delete_after=None if ctx.interaction else 5,
-        )
-        return
-
-    state_key = state.lower()
-    config = STATUS_CONFIG[state_key]
-
-    status_channel = discord.utils.get(ctx.guild.text_channels, name=STATUS_CHANNEL_NAME)
-    if not status_channel:
-        await ctx.send(
-            f"❌ Unable to find channel {STATUS_CHANNEL_NAME}!",
-            ephemeral=True,
-            delete_after=None if ctx.interaction else 5,
-        )
-        return
-
-    await remove_previous_status_messages(status_channel)
-
     embed = discord.Embed(
-        title=config["title"],
-        description=f"Software status updated to **{state_key.upper()}**.",
-        color=config["color"],
+        title="🎛️ User Control Panel",
+        description=(
+            "Manage your subscription and script access using the buttons below:\n\n"
+            "📜 **Get Loadstring** — Copy the official Roblox script loader\n"
+            "📦 **Get File** — Download exclusive files *(Pro subscribers only)*\n"
+            "🔄 **Reset HWID** — Unlink your current device HWID to switch PC/Mobile\n"
+            "🎭 **Redeem Roles** — Claim your **Standard** / **Pro** customer roles"
+        ),
+        color=discord.Color.blurple(),
     )
     embed.set_thumbnail(url=LOGO_IMAGE_URL)
-    embed.set_image(url=config["image"])
-    embed.set_footer(
-        text=f"Updated by {ctx.author.display_name}", icon_url=ctx.author.display_avatar.url
-    )
+    embed.set_image(url=BANNER_IMAGE_URL)
+    embed.set_footer(text="Automated Customer Dashboard")
 
-    await status_channel.send(embed=embed)
-
-    if ctx.interaction:
-        await ctx.send(
-            f"✅ Status set to **{state_key.upper()}** in {status_channel.mention}.", ephemeral=True
-        )
-    else:
-        try:
-            await ctx.message.delete()
-        except Exception:
-            pass
+    await ctx.channel.send(embed=embed, view=UserDashboardView())
+    await finish_panel_command(ctx)
 
 
 @bot.hybrid_command(
@@ -1367,10 +1698,10 @@ async def status_command(ctx: commands.Context, state: str):
 async def ticketpanel(ctx: commands.Context):
     await ctx.defer(ephemeral=True)
     embed = discord.Embed(
-        title="📩 KoSMO - Purchase Panel",
+        title="📩 Purchase Panel",
         description=(
-            "Welcome to the **KoSMO Hub** purchase portal!\n\n"
-            "Click the button below to select your plan and open a private ticket.\n\n"
+            "Welcome to our purchase portal!\n\n"
+            "Choose between **Standard Lifetime ($4)** and **Pro Lifetime ($10)** by clicking the button below.\n\n"
             "⏰ **Support Hours:** 24/7 Support\n"
             "⚠️ Please do not create multiple tickets at once."
         ),
@@ -1378,7 +1709,7 @@ async def ticketpanel(ctx: commands.Context):
     )
     embed.set_thumbnail(url=LOGO_IMAGE_URL)
     embed.set_image(url=BANNER_IMAGE_URL)
-    embed.set_footer(text="KoSMO Hub • Official Ticket System")
+    embed.set_footer(text="Official Ticket System")
 
     await ctx.channel.send(embed=embed, view=TicketPanelView())
     await finish_panel_command(ctx)
@@ -1391,9 +1722,9 @@ async def ticketpanel(ctx: commands.Context):
 async def supportpanel(ctx: commands.Context):
     await ctx.defer(ephemeral=True)
     embed = discord.Embed(
-        title="🛠️ KoSMO - Support Portal",
+        title="🛠️ Support Portal",
         description=(
-            "Welcome to the **KoSMO Hub** Support Helpdesk!\n\n"
+            "Welcome to the Support Helpdesk!\n\n"
             "Need help or experiencing an issue? Click the button below to open a private support"
             " ticket.\n\n"
             "⏰ **Support Hours:** 24/7 Support\n"
@@ -1403,7 +1734,7 @@ async def supportpanel(ctx: commands.Context):
     )
     embed.set_thumbnail(url=LOGO_IMAGE_URL)
     embed.set_image(url=BANNER_IMAGE_URL)
-    embed.set_footer(text="KoSMO Hub • Official Support Panel")
+    embed.set_footer(text="Official Support Panel")
 
     await ctx.channel.send(embed=embed, view=SupportPanelView())
     await finish_panel_command(ctx)
@@ -1425,7 +1756,6 @@ async def keylist_channel(ctx: commands.Context, channel: Optional[discord.TextC
     cfg, _ = await _fetch_json(CONFIG_FILE_PATH)
     old_channel_id = cfg.get("keylist_channel_id")
 
-    # If the database moves to another channel, remove the old messages
     if old_channel_id and int(old_channel_id) != target.id:
         old_channel = bot.get_channel(int(old_channel_id))
         if isinstance(old_channel, discord.TextChannel):
@@ -1475,29 +1805,28 @@ METHOD_CHOICES = [
     app_commands.Choice(name="📎 Direct file (+ link as backup)", value="file"),
 ]
 RANK_CHOICES = [
-    app_commands.Choice(name="Standard and up", value="Standard"),
-    app_commands.Choice(name="Pro and up", value="Pro"),
-    app_commands.Choice(name="VIP only", value="VIP"),
+    app_commands.Choice(name="Standard", value="Standard"),
+    app_commands.Choice(name="Pro", value="Pro"),
 ]
 
 
 @bot.hybrid_command(
-    name="file", description="Send a download (launcher.exe / KosmoLauncher.zip) by DM"
+    name="file", description="Send a Pro-exclusive file (launcher.exe / KosmoLauncher.zip) by DM"
 )
 @app_commands.describe(
     file="Which file to send",
     method="Send a download link or the file itself",
-    member="Send it to this person (default: you)",
-    min_rank="Instead: send to everyone owning a key of this rank or higher",
+    member="Send it to a specific Pro user (default: you)",
+    broadcast_pro="Send to all active Pro key owners",
 )
-@app_commands.choices(file=FILE_CHOICES, method=METHOD_CHOICES, min_rank=RANK_CHOICES)
+@app_commands.choices(file=FILE_CHOICES, method=METHOD_CHOICES)
 @staff_only()
 async def file_command(
     ctx: commands.Context,
     file: str,
     method: str = "link",
     member: Optional[discord.Member] = None,
-    min_rank: Optional[str] = None,
+    broadcast_pro: bool = False,
 ):
     await ctx.defer(ephemeral=True)
     if file not in DOWNLOAD_FILES:
@@ -1507,23 +1836,29 @@ async def file_command(
         method = "link"
     label = DOWNLOAD_FILES[file]["label"]
 
-    if member and min_rank:
-        await ctx.send("❌ Choose either a member or a min_rank, not both.", ephemeral=True)
+    if member and broadcast_pro:
+        await ctx.send("❌ Choose either a specific member or broadcast_pro, not both.", ephemeral=True)
         return
 
-    if min_rank:
-        if rank_value(min_rank) == 0 and min_rank.strip().lower() != "standard":
-            await ctx.send("❌ Rank must be Standard, Pro or VIP.", ephemeral=True)
-            return
-        sent, failed = await broadcast_file(file, method, min_rank)
+    if broadcast_pro:
+        sent, failed = await broadcast_pro_file(file, method)
         await ctx.send(
-            f"✅ **{label}** sent to **{sent}** key owner(s) with rank **{min_rank}+**."
+            f"✅ **{label}** sent to **{sent}** **Pro** key owner(s)."
             + (f"\n⚠️ {failed} could not be reached (DMs closed or user not found)." if failed else ""),
             ephemeral=True,
         )
         return
 
     target = member or ctx.author
+    if member:
+        keys_data = await read_keys(max_age=5)
+        if not user_has_pro(member, keys_data):
+            await ctx.send(
+                f"❌ {member.mention} does not have a **Pro** subscription! File downloads are for **Pro** users only.",
+                ephemeral=True,
+            )
+            return
+
     try:
         sent_as = await send_file_dm(target, file, method)
     except discord.Forbidden:
@@ -1541,21 +1876,19 @@ async def file_command(
 
 @bot.hybrid_command(
     name="autofile",
-    description="Auto-DM a file to new key owners of a minimum rank (or turn it off)",
+    description="Auto-DM a file to new Pro key owners (or turn it off)",
 )
 @app_commands.describe(
-    file="File to send automatically, or Off",
-    min_rank="Only for keys of this rank or higher",
+    file="File to send automatically to Pro users, or Off",
     method="Send a download link or the file itself",
 )
 @app_commands.choices(
     file=FILE_CHOICES + [app_commands.Choice(name="⛔ Off", value="off")],
-    min_rank=RANK_CHOICES,
     method=METHOD_CHOICES,
 )
 @staff_only()
 async def autofile_command(
-    ctx: commands.Context, file: str, min_rank: str = "Standard", method: str = "link"
+    ctx: commands.Context, file: str, method: str = "link"
 ):
     await ctx.defer(ephemeral=True)
     file = file.lower()
@@ -1571,7 +1904,7 @@ async def autofile_command(
                 c.pop(k, None)
         else:
             c["autofile_file"] = file
-            c["autofile_min_rank"] = min_rank
+            c["autofile_min_rank"] = "Pro"
             c["autofile_method"] = method
         return True, True
 
@@ -1580,25 +1913,19 @@ async def autofile_command(
         await ctx.send("⛔ Auto-send is now **off**.", ephemeral=True)
     else:
         await ctx.send(
-            f"✅ From now on, every new key of rank **{min_rank}+** automatically sends"
+            f"✅ From now on, every new **Pro** key automatically sends"
             f" **{DOWNLOAD_FILES[file]['label']}** by DM to its owner ({method}).",
             ephemeral=True,
         )
 
 
-@bot.hybrid_command(name="genkey", description="Generate an access key and send it by DM")
+@bot.hybrid_command(name="genkey", description="Generate an access key with custom duration and send it by DM")
 @app_commands.describe(
-    duration="lt = lifetime, or number + m (minutes) / h (hours) / d (days) / mo (months) / y (years). Ex: 5m, 1h, 7d",
-    rank="Rank associated with this key (Standard, Pro, VIP)",
+    duration="lt = lifetime, or number + m (minutes) / h (hours) / d (days) / mo (months) / y (years). Ex: 5m, 1h, 7d, lt",
+    rank="Plan associated with this key (Standard or Pro)",
     member="Who receives the key (default: you)",
 )
-@app_commands.choices(
-    rank=[
-        app_commands.Choice(name="Standard", value="Standard"),
-        app_commands.Choice(name="Pro", value="Pro"),
-        app_commands.Choice(name="VIP", value="VIP"),
-    ]
-)
+@app_commands.choices(rank=RANK_CHOICES)
 @staff_only()
 async def genkey(
     ctx: commands.Context,
@@ -1608,6 +1935,7 @@ async def genkey(
 ):
     await ctx.defer(ephemeral=True)
     target_user = member if member else ctx.author
+    clean_rank = normalize_rank(rank)
 
     try:
         parse_duration(duration)
@@ -1618,18 +1946,18 @@ async def genkey(
     msg = await ctx.send("⏳ *Saving key to GitHub...*", ephemeral=True)
 
     try:
-        new_key, label, expires_at = await create_key(duration, rank, owner=target_user)
+        new_key, label, expires_at = await create_key(duration, clean_rank, owner=target_user)
     except GitHubError as e:
         await msg.edit(content=f"❌ Error saving key to GitHub: {e}")
         return
 
     embed = discord.Embed(
-        title="🚀 Welcome to KoSMO Hub",
+        title="🚀 Access Key Generated",
         description="Your access key has been successfully generated!",
         color=discord.Color.purple(),
     )
     embed.add_field(name="🔑 Your Key", value=f"`{new_key}`", inline=False)
-    embed.add_field(name="👑 Key Rank", value=f"**{rank}**", inline=True)
+    embed.add_field(name="👑 Plan", value=f"**{clean_rank}**", inline=True)
 
     if expires_at is None:
         embed.add_field(name="⏳ Duration", value="♾️ **Lifetime**", inline=True)
@@ -1642,14 +1970,13 @@ async def genkey(
         )
 
     embed.add_field(
-        name="⚠️ Single-Device Warning",
-        value="This key binds strictly to **1 device** (HWID Locked) upon first use.",
+        name="⚠️ Single-Device HWID Lock",
+        value="Upon first injection, your HWID is registered automatically and you will log in without re-entering the key.",
         inline=False,
     )
-    embed.add_field(name="✨ Status", value="Enjoy **KoSMO** and play smart!", inline=False)
     embed.set_thumbnail(url=LOGO_IMAGE_URL)
     embed.set_image(url=BANNER_IMAGE_URL)
-    embed.set_footer(text="KoSMO Hub System • Single-Device Authentication")
+    embed.set_footer(text="Single-Device Authentication System")
 
     duration_line = (
         "Lifetime"
@@ -1661,52 +1988,35 @@ async def genkey(
         await target_user.send(embed=embed)
         if target_user != ctx.author:
             await msg.edit(
-                content=f"✅ Key generated ({rank} | {duration_line}) and sent via DM to {target_user.mention}!"
+                content=f"✅ Key generated ({clean_rank} | {duration_line}) and sent via DM to {target_user.mention}!"
             )
         else:
             await msg.edit(
-                content=f"✅ {ctx.author.mention}, your key is ready ({rank} | {duration_line})! Check your DMs."
+                content=f"✅ {ctx.author.mention}, your key is ready ({clean_rank} | {duration_line})! Check your DMs."
             )
     except Exception:
         await msg.edit(
-            content=f"✅ Key generated: `{new_key}` ({rank} | {duration_line}). Failed to send DM to {target_user.mention}, check DM settings."
+            content=f"✅ Key generated: `{new_key}` ({clean_rank} | {duration_line}). Failed to send DM to {target_user.mention}, check DM settings."
         )
 
-    # DM the staff member who created it: which key, and who it is for.
-    # (If the creator is also the recipient, the DM above already contains the key.)
     if target_user != ctx.author:
-        await dm_creator(ctx.author, target_user, new_key, rank, label, expires_at)
-
-
-@genkey.autocomplete("duration")
-async def genkey_duration_autocomplete(interaction: discord.Interaction, current: str):
-    if not is_staff_user(interaction.user):
-        return []
-    return [
-        app_commands.Choice(name=name, value=value)
-        for name, value in duration_suggestions(current)[:25]
-    ]
+        await dm_creator(ctx.author, target_user, new_key, clean_rank, label, expires_at)
 
 
 @bot.hybrid_command(
-    name="setrank", description="Change the rank of an existing access key"
+    name="setrank", description="Change the plan of an existing access key (Standard or Pro)"
 )
-@app_commands.describe(key="The target key", rank="The new rank for the key")
-@app_commands.choices(
-    rank=[
-        app_commands.Choice(name="Standard", value="Standard"),
-        app_commands.Choice(name="Pro", value="Pro"),
-        app_commands.Choice(name="VIP", value="VIP"),
-    ]
-)
+@app_commands.describe(key="The target key", rank="The new plan for the key")
+@app_commands.choices(rank=RANK_CHOICES)
 @staff_only()
 async def setrank(ctx: commands.Context, key: str, rank: str):
     await ctx.defer(ephemeral=True)
     key = key.strip()
+    clean_rank = normalize_rank(rank)
 
     def mutator(keys):
         if key in keys:
-            keys[key]["rank"] = rank
+            keys[key]["rank"] = clean_rank
             return True, True
         return False, False
 
@@ -1719,7 +2029,7 @@ async def setrank(ctx: commands.Context, key: str, rank: str):
     if updated:
         request_keylist_refresh()
         await ctx.send(
-            f"👑 Rank for key `{key}` successfully updated to **{rank}**!", ephemeral=True
+            f"👑 Plan for key `{key}` successfully updated to **{clean_rank}**!", ephemeral=True
         )
     else:
         await ctx.send(f"❌ Key `{key}` not found.", ephemeral=True)
@@ -1739,8 +2049,8 @@ async def setrank_autocomplete(interaction: discord.Interaction, current: str):
     for k, v in keys_data.items():
         if current in k.lower():
             v = v if isinstance(v, dict) else {}
-            r = v.get("rank", "Standard")
-            choices.append(app_commands.Choice(name=f"{k} [Rank: {r}]"[:100], value=k))
+            r = normalize_rank(v.get("rank", "Standard"))
+            choices.append(app_commands.Choice(name=f"{k} [Plan: {r}]"[:100], value=k))
         if len(choices) >= 25:
             break
     return choices
@@ -1840,15 +2150,59 @@ async def reduceduration_autocomplete(interaction: discord.Interaction, current:
 
 
 @bot.hybrid_command(
+    name="resethwid", description="Staff: manually reset the HWID of a key"
+)
+@app_commands.describe(key="The key whose HWID should be reset")
+@staff_only()
+async def staff_resethwid(ctx: commands.Context, key: str):
+    await ctx.defer(ephemeral=True)
+    key = key.strip()
+    try:
+        res = await reset_key_hwid(key)
+    except GitHubError as e:
+        await ctx.send(f"❌ GitHub error: {e}", ephemeral=True)
+        return
+
+    if res == "reset":
+        request_keylist_refresh()
+        await ctx.send(f"🔄 HWID reset for key `{key}`!", ephemeral=True)
+    elif res == "already_reset":
+        await ctx.send(f"ℹ️ Key `{key}` already has no HWID bound.", ephemeral=True)
+    else:
+        await ctx.send(f"❌ Key `{key}` not found.", ephemeral=True)
+
+
+@staff_resethwid.autocomplete("key")
+async def resethwid_autocomplete(interaction: discord.Interaction, current: str):
+    if not is_staff_user(interaction.user):
+        return []
+    try:
+        keys_data = await read_keys(max_age=10)
+    except GitHubError:
+        return []
+
+    current = current.lower()
+    choices = []
+    for k, v in keys_data.items():
+        if current in k.lower():
+            v = v if isinstance(v, dict) else {}
+            hw = "HWID: Yes" if is_hwid_bound(v) else "HWID: No"
+            choices.append(app_commands.Choice(name=f"{k} ({hw})"[:100], value=k))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+@bot.hybrid_command(
     name="keylist",
     aliases=["kaylist"],
-    description="Show all keys with their rank, status, and expiry",
+    description="Show all keys with their plan, HWID status, and expiry",
 )
 @staff_only()
 async def keylist(ctx: commands.Context):
     await ctx.defer(ephemeral=True)
     keys_data = await read_keys()
-    title = "🔑 KoSMO Key Management (HWID Bound)"
+    title = "🔑 Key Management (HWID Bound)"
 
     if not keys_data:
         embed = discord.Embed(
@@ -1861,8 +2215,9 @@ async def keylist(ctx: commands.Context):
     for k, v in keys_data.items():
         v = v if isinstance(v, dict) else {}
         status = "🔴 Used" if v.get("used") else "🟢 Available"
-        rank = v.get("rank", "Standard")
-        lines.append(f"`{k}` | 👑 **{rank}** | {status} | {expiry_text(v)}")
+        hw = "🔒 HWID: Yes" if is_hwid_bound(v) else "🔓 HWID: No"
+        rank = normalize_rank(v.get("rank", "Standard"))
+        lines.append(f"`{k}` | 👑 **{rank}** | {status} | {hw} | {expiry_text(v)}")
 
     chunks, current, size = [], [], 0
     for line in lines:
