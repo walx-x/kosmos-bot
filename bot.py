@@ -33,7 +33,7 @@ CONFIG_FILE_PATH = "KosmoConfig.json"  # stores the keylist channel + message id
 
 ALLOWED_USERS = ["8y.o", "kosmontop"]
 VISITOR_ROLE_NAME = "Visitor"
-KOSMO_MEMBER_ROLE_NAME = "KoSMO Member"
+KOSMO_MEMBER_ROLE_NAME = "Buyer"
 MOD_ROLE_NAME = "Mod"
 
 LOG_CHANNEL_NAME = "⮚︱logs❗"
