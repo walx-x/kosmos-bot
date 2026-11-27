@@ -51,7 +51,7 @@ BANNER_IMAGE_URL = f"{GITHUB_ASSETS}/kosmobanner.png"
 
 # Official Roblox Loadstring shown by "Get Loadstring"
 ROBLOX_LOADSTRING = (
-    'loadstring(game:HttpGet("https://raw.githubusercontent.com/walx-x/kosmoskeystxt/refs/heads/main/LoaderKoSMO"))()'
+    'loadstring(game:HttpGet("https://raw.githubusercontent.com/walx-x/Kosmo/refs/heads/main/Loader.lua"))()'
 )
 
 # Files available exclusively to Pro users (stored in the kosmos-bot repo)
