@@ -460,7 +460,7 @@ async def create_key(
     rank: str = "Standard",
     owner: Union[discord.abc.User, str, None] = None,
 ):
-    """Create a key with custom duration and plan (Standard or Pro) and auto-assign Discord roles."""
+    """Create a key with custom duration and plan (Standard or Pro) and auto-assign Discord roles if owner is set."""
     label, expires_at = parse_duration(duration_text)
     clean_rank = normalize_rank(rank)
 
@@ -606,7 +606,7 @@ async def dm_creator(
     elif target is not None:
         target_text = f"{target.mention} (`{target.name}`)"
     else:
-        target_text = "— (not assigned)"
+        target_text = "— (unlinked)"
 
     embed = discord.Embed(
         title="🔑 Key Created",
@@ -1643,7 +1643,7 @@ class CreateKeyModal(Modal, title="Create Key"):
     )
     owner = TextInput(
         label="For (Discord username or ID)",
-        placeholder="e.g. kosmontop or 123456789012345678",
+        placeholder="Leave empty to keep unlinked until redeemed",
         required=False,
         max_length=60,
     )
@@ -1680,7 +1680,7 @@ class CreateKeyModal(Modal, title="Create Key"):
         for_line = (
             f"\n👤 **For:** {target.mention}"
             if isinstance(target, discord.abc.User)
-            else (f"\n👤 **For:** `{target}`" if target else "")
+            else (f"\n👤 **For:** `{target}`" if target else "\n👤 **For:** Unlinked (redeemable via panel)")
         )
         await interaction.followup.send(
             f"🔑 **New Key Created:** `{key}`\n👑 **Plan:** {clean_rank}\n{expiry_line}{for_line}",
@@ -2006,7 +2006,7 @@ async def autofile_command(
 @app_commands.describe(
     duration="lt = lifetime, or number + m (minutes) / h (hours) / d (days) / mo (months) / y (years). Ex: 5m, 1h, 7d, lt",
     rank="Plan associated with this key (Standard or Pro)",
-    member="Who receives the key (default: you)",
+    member="Discord user to link the key to (leave empty to keep unlinked and receive it in your DM)",
 )
 @app_commands.choices(rank=RANK_CHOICES)
 @staff_only()
@@ -2017,7 +2017,7 @@ async def genkey(
     member: Optional[discord.Member] = None,
 ):
     await ctx.defer(ephemeral=True)
-    target_user = member if member else ctx.author
+    dm_recipient = member if member else ctx.author
     clean_rank = normalize_rank(rank)
 
     try:
@@ -2029,7 +2029,7 @@ async def genkey(
     msg = await ctx.send("⏳ *Saving key to GitHub...*", ephemeral=True)
 
     try:
-        new_key, label, expires_at = await create_key(duration, clean_rank, owner=target_user)
+        new_key, label, expires_at = await create_key(duration, clean_rank, owner=member)
     except GitHubError as e:
         await msg.edit(content=f"❌ Error saving key to GitHub: {e}")
         return
@@ -2052,6 +2052,13 @@ async def genkey(
             inline=True,
         )
 
+    if member is None:
+        embed.add_field(
+            name="🔗 Discord Link",
+            value="Unlinked — stays unlinked until redeemed via **Redeem Roles** or `/setowner`.",
+            inline=False,
+        )
+
     embed.add_field(
         name="⚠️ Single-Device HWID Lock",
         value="Upon first injection, your HWID is registered automatically and you will log in without re-entering the key.",
@@ -2068,22 +2075,32 @@ async def genkey(
     )
 
     try:
-        await target_user.send(embed=embed)
-        if target_user != ctx.author:
+        await dm_recipient.send(embed=embed)
+        if member is not None:
+            if member != ctx.author:
+                await msg.edit(
+                    content=f"✅ Key generated ({clean_rank} | {duration_line}), linked to {member.mention} (roles assigned), and sent via DM!"
+                )
+            else:
+                await msg.edit(
+                    content=f"✅ Key generated ({clean_rank} | {duration_line}) and linked to {ctx.author.mention}! Check your DMs."
+                )
+        else:
             await msg.edit(
-                content=f"✅ Key generated ({clean_rank} | {duration_line}), linked to {target_user.mention} (roles assigned), and sent via DM!"
+                content=f"✅ Unlinked key generated (`{new_key}` | {clean_rank} | {duration_line}) and sent to your DMs! It will stay unlinked until redeemed or assigned via `/setowner`."
+            )
+    except Exception:
+        if member is not None:
+            await msg.edit(
+                content=f"✅ Key generated: `{new_key}` ({clean_rank} | {duration_line}) and roles assigned to {member.mention}. Failed to send DM, check DM settings."
             )
         else:
             await msg.edit(
-                content=f"✅ {ctx.author.mention}, your key is ready ({clean_rank} | {duration_line})! Check your DMs."
+                content=f"✅ Unlinked key generated: `{new_key}` ({clean_rank} | {duration_line}). Failed to send DM, check your DM settings."
             )
-    except Exception:
-        await msg.edit(
-            content=f"✅ Key generated: `{new_key}` ({clean_rank} | {duration_line}) and roles assigned to {target_user.mention}. Failed to send DM, check DM settings."
-        )
 
-    if target_user != ctx.author:
-        await dm_creator(ctx.author, target_user, new_key, clean_rank, label, expires_at)
+    if member is not None and member != ctx.author:
+        await dm_creator(ctx.author, member, new_key, clean_rank, label, expires_at)
 
 
 @bot.hybrid_command(
