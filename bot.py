@@ -7,7 +7,7 @@ import re
 import secrets
 import string
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 from urllib.parse import quote
 
 import aiohttp
@@ -33,8 +33,11 @@ CONFIG_FILE_PATH = "KosmoConfig.json"  # stores the keylist channel + message id
 
 ALLOWED_USERS = ["8y.o", "kosmontop"]
 VISITOR_ROLE_NAME = "Visitor"
-KOSMO_MEMBER_ROLE_NAME = "Buyer"
+KOSMO_MEMBER_ROLE_NAME = "Kosmo Member"
 MOD_ROLE_NAME = "Mod"
+
+BUYER_ROLE_ID = 1550217120875548722
+PRO_ROLE_ID = 1550217371229098054
 
 LOG_CHANNEL_NAME = "⮚︱logs❗"
 TICKET_CATEGORY_NAME = "───🎫Tickets ───"
@@ -218,20 +221,131 @@ async def on_command_error(ctx: commands.Context, error: Exception):
         pass
 
 
-# --- AUTOMATIC ROLE MANAGEMENT ---
+# --- AUTOMATIC ROLE MANAGEMENT (1 DISCORD PER KEY & AUTO SYNC) ---
+async def sync_member_roles(
+    member: discord.Member, keys_data: Optional[dict] = None
+) -> Tuple[List[str], List[str]]:
+    """Sync Buyer (1550217120875548722) & Pro (1550217371229098054) roles strictly from active linked keys."""
+    if keys_data is None:
+        keys_data = await read_keys()
+
+    user_keys = get_user_keys(keys_data, member.id)
+    has_active_key = len(user_keys) > 0
+    has_pro_key = any(normalize_rank(v.get("rank")) == "Pro" for v in user_keys.values())
+
+    guild = member.guild
+    buyer_role = guild.get_role(BUYER_ROLE_ID)
+    pro_role = guild.get_role(PRO_ROLE_ID)
+    kosmo_member_role = discord.utils.find(
+        lambda r: r.name.lower() == KOSMO_MEMBER_ROLE_NAME.lower(), guild.roles
+    )
+    visitor_role = discord.utils.find(
+        lambda r: r.name.lower() == VISITOR_ROLE_NAME.lower(), guild.roles
+    )
+
+    roles_to_add: List[discord.Role] = []
+    roles_to_remove: List[discord.Role] = []
+
+    if has_active_key:
+        if buyer_role and buyer_role not in member.roles:
+            roles_to_add.append(buyer_role)
+        if kosmo_member_role and kosmo_member_role not in member.roles:
+            roles_to_add.append(kosmo_member_role)
+
+        if has_pro_key:
+            if pro_role and pro_role not in member.roles:
+                roles_to_add.append(pro_role)
+        else:
+            if pro_role and pro_role in member.roles:
+                roles_to_remove.append(pro_role)
+
+        if visitor_role and visitor_role in member.roles:
+            roles_to_remove.append(visitor_role)
+    else:
+        if not is_staff_user(member):
+            if buyer_role and buyer_role in member.roles:
+                roles_to_remove.append(buyer_role)
+            if pro_role and pro_role in member.roles:
+                roles_to_remove.append(pro_role)
+            if kosmo_member_role and kosmo_member_role in member.roles:
+                roles_to_remove.append(kosmo_member_role)
+
+    added_names = [r.name for r in roles_to_add]
+    removed_names = [r.name for r in roles_to_remove]
+
+    if roles_to_add:
+        await member.add_roles(*roles_to_add, reason="KoSMO Automatic Key Role Sync")
+    if roles_to_remove:
+        await member.remove_roles(*roles_to_remove, reason="KoSMO Automatic Key Role Sync")
+
+    return added_names, removed_names
+
+
+async def sync_user_roles_across_guilds(
+    user_id: int, keys_data: Optional[dict] = None
+) -> Tuple[List[str], List[str]]:
+    """Find the Discord user across all connected guilds and sync their Buyer/Pro roles."""
+    if keys_data is None:
+        keys_data = await read_keys()
+
+    all_added: List[str] = []
+    all_removed: List[str] = []
+
+    for guild in bot.guilds:
+        member = guild.get_member(int(user_id))
+        if member is None:
+            try:
+                member = await guild.fetch_member(int(user_id))
+            except (discord.NotFound, discord.HTTPException):
+                member = None
+        if member is not None:
+            try:
+                added, removed = await sync_member_roles(member, keys_data)
+                all_added.extend(added)
+                all_removed.extend(removed)
+            except discord.Forbidden:
+                print(f"[ROLE ERROR] Missing permissions to edit roles for {member} in {guild.name}")
+            except Exception as e:
+                print(f"[ROLE SYNC ERROR] {e}")
+
+    return all_added, all_removed
+
+
 @bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
-    if before.roles != after.roles:
-        has_visitor = any(role.name == VISITOR_ROLE_NAME for role in after.roles)
-        has_kosmo_member = any(role.name == KOSMO_MEMBER_ROLE_NAME for role in after.roles)
+    if before.roles == after.roles or after.bot:
+        return
 
-        if has_visitor and has_kosmo_member:
-            visitor_role = discord.utils.get(after.guild.roles, name=VISITOR_ROLE_NAME)
-            if visitor_role:
-                try:
-                    await after.remove_roles(visitor_role)
-                except Exception as e:
-                    print(f"[ROLE ERROR] {e}")
+    before_ids = {r.id for r in before.roles}
+    after_ids = {r.id for r in after.roles}
+    gained_ids = after_ids - before_ids
+
+    has_visitor = any(role.name.lower() == VISITOR_ROLE_NAME.lower() for role in after.roles)
+    has_customer_role = (
+        BUYER_ROLE_ID in after_ids
+        or PRO_ROLE_ID in after_ids
+        or any(role.name.lower() == KOSMO_MEMBER_ROLE_NAME.lower() for role in after.roles)
+    )
+
+    if has_visitor and has_customer_role:
+        visitor_role = discord.utils.find(
+            lambda r: r.name.lower() == VISITOR_ROLE_NAME.lower(), after.guild.roles
+        )
+        if visitor_role:
+            try:
+                await after.remove_roles(visitor_role, reason="Customer role assigned")
+            except Exception as e:
+                print(f"[ROLE ERROR] {e}")
+
+    # Enforce 1 Discord per active key: strip Buyer/Pro if assigned without an active linked key
+    if (BUYER_ROLE_ID in gained_ids or PRO_ROLE_ID in gained_ids) and not is_staff_user(after):
+        try:
+            keys_data = await read_keys(max_age=2)
+            user_keys = get_user_keys(keys_data, after.id)
+            if not user_keys:
+                await sync_member_roles(after, keys_data)
+        except Exception as e:
+            print(f"[ROLE GUARD ERROR] {e}")
 
 
 # --- ASYNC GITHUB HELPERS ---
@@ -346,7 +460,7 @@ async def create_key(
     rank: str = "Standard",
     owner: Union[discord.abc.User, str, None] = None,
 ):
-    """Create a key with custom duration and plan (Standard or Pro)."""
+    """Create a key with custom duration and plan (Standard or Pro) and auto-assign Discord roles."""
     label, expires_at = parse_duration(duration_text)
     clean_rank = normalize_rank(rank)
 
@@ -376,8 +490,10 @@ async def create_key(
 
     key = await modify_keys(mutator)
     request_keylist_refresh()
-    if owner_id and clean_rank == "Pro":
-        schedule_autofile(owner_id, clean_rank)
+    if owner_id:
+        await sync_user_roles_across_guilds(int(owner_id))
+        if clean_rank == "Pro":
+            schedule_autofile(int(owner_id), clean_rank)
     return key, label, expires_at
 
 
@@ -456,10 +572,13 @@ def expiry_text(entry: dict, style: str = "R") -> str:
 async def purge_expired():
     def mutator(keys):
         now_ts = datetime.now(timezone.utc).timestamp()
-        expired = [k for k, v in keys.items() if is_expired(v, now_ts)]
-        for k in expired:
-            del keys[k]
-        return bool(expired), expired
+        expired_items = []
+        for k, v in list(keys.items()):
+            if is_expired(v, now_ts):
+                owner_id = v.get("owner_id") if isinstance(v, dict) else None
+                expired_items.append((k, owner_id))
+                del keys[k]
+        return bool(expired_items), expired_items
 
     return await modify_keys(mutator)
 
@@ -514,16 +633,23 @@ async def dm_creator(
 @tasks.loop(minutes=1)
 async def expire_keys_loop():
     try:
-        removed = await purge_expired()
+        removed_items = await purge_expired()
     except Exception as e:
         print(f"[EXPIRY ERROR] {e!r}")
         return
-    if removed:
-        print(f"[EXPIRY] Removed {len(removed)} expired key(s): {', '.join(removed)}")
+    if removed_items:
+        removed_keys = [k for k, _ in removed_items]
+        owner_ids = {int(oid) for _, oid in removed_items if oid}
+
+        keys_data = await read_keys()
+        for oid in owner_ids:
+            await sync_user_roles_across_guilds(oid, keys_data)
+
+        print(f"[EXPIRY] Removed {len(removed_keys)} expired key(s): {', '.join(removed_keys)}")
         embed = discord.Embed(
             title="⌛ Expired Keys Removed",
-            description="\n".join(f"`{k}`" for k in removed[:50])
-            + (f"\n…and {len(removed) - 50} more" if len(removed) > 50 else ""),
+            description="\n".join(f"`{k}`" for k in removed_keys[:50])
+            + (f"\n…and {len(removed_keys) - 50} more" if len(removed_keys) > 50 else ""),
             color=discord.Color.orange(),
         )
         await send_to_log_channels(embed)
@@ -894,42 +1020,9 @@ def user_has_pro(user: discord.abc.User, keys_data: dict) -> bool:
     if any(normalize_rank(v.get("rank")) == "Pro" for v in user_keys.values()):
         return True
     if isinstance(user, discord.Member):
-        if any(r.name.strip().lower() == "pro" for r in user.roles):
+        if any(r.id == PRO_ROLE_ID or r.name.strip().lower() == "pro" for r in user.roles):
             return True
     return False
-
-
-async def assign_customer_roles(member: discord.Member, ranks: List[str]) -> List[str]:
-    """Assign KoSMO Member + Standard/Pro role(s) and remove Visitor."""
-    guild = member.guild
-    added_names = []
-
-    target_role_names = {KOSMO_MEMBER_ROLE_NAME}
-    for r in ranks:
-        target_role_names.add(normalize_rank(r))
-
-    roles_to_add = []
-    for role_name in target_role_names:
-        role = discord.utils.find(
-            lambda r: r.name.lower() == role_name.lower(), guild.roles
-        )
-        if role and role not in member.roles:
-            roles_to_add.append(role)
-            added_names.append(role.name)
-
-    if roles_to_add:
-        await member.add_roles(*roles_to_add, reason="KoSMO Role Redemption")
-
-    visitor_role = discord.utils.find(
-        lambda r: r.name.lower() == VISITOR_ROLE_NAME.lower(), guild.roles
-    )
-    if visitor_role and visitor_role in member.roles:
-        try:
-            await member.remove_roles(visitor_role, reason="KoSMO Role Redemption")
-        except Exception:
-            pass
-
-    return added_names
 
 
 class ResetHwidSelect(Select):
@@ -1015,26 +1108,24 @@ class RedeemKeyModal(Modal, title="Redeem Your License Key"):
             return
         if status == "taken":
             await interaction.followup.send(
-                "❌ This key is already linked to another Discord account!", ephemeral=True
+                "❌ This key is already linked to another Discord account! Only 1 Discord account at a time can hold the Buyer role for a key.",
+                ephemeral=True,
             )
             return
 
         request_keylist_refresh()
-        if isinstance(interaction.user, discord.Member):
-            try:
-                added = await assign_customer_roles(interaction.user, [rank])
-                roles_msg = (
-                    f"Assigned roles: {', '.join(f'**{r}**' for r in added)}"
-                    if added
-                    else f"You already have the **{rank}** and **{KOSMO_MEMBER_ROLE_NAME}** roles!"
-                )
-            except discord.Forbidden:
-                roles_msg = "⚠️ Key linked, but I lack permissions to assign roles. Contact staff!"
+        if rank == "Pro":
+            schedule_autofile(interaction.user.id, rank)
+
+        added, _ = await sync_user_roles_across_guilds(interaction.user.id)
+        if added:
+            roles_msg = f"Assigned roles: {', '.join(f'**{r}**' for r in added)}"
         else:
-            roles_msg = "Key linked to your account!"
+            roles_msg = "Your **Buyer** role is active!"
 
         await interaction.followup.send(
-            f"✅ Key `{entered_key}` (**{rank}**) redeemed!\n{roles_msg}", ephemeral=True
+            f"✅ Key `{entered_key}` (**{rank}**) linked to your Discord!\n{roles_msg}",
+            ephemeral=True,
         )
 
 
@@ -1058,7 +1149,8 @@ class UserDashboardView(View):
 
         user_keys = get_user_keys(keys_data, interaction.user.id)
         has_buyer_role = isinstance(interaction.user, discord.Member) and any(
-            r.name.lower() in (KOSMO_MEMBER_ROLE_NAME.lower(), "standard", "pro")
+            r.id in (BUYER_ROLE_ID, PRO_ROLE_ID)
+            or r.name.lower() in (KOSMO_MEMBER_ROLE_NAME.lower(), "standard", "pro")
             for r in interaction.user.roles
         )
 
@@ -1204,24 +1296,11 @@ class UserDashboardView(View):
             return
 
         await interaction.response.defer(ephemeral=True)
-        ranks = [normalize_rank(v.get("rank")) for v in user_keys.values()]
-
-        if not isinstance(interaction.user, discord.Member):
-            await interaction.followup.send("❌ Use this button inside the server.", ephemeral=True)
-            return
-
-        try:
-            added = await assign_customer_roles(interaction.user, ranks)
-        except discord.Forbidden:
-            await interaction.followup.send(
-                "❌ I don't have permission to assign roles. Please contact staff!",
-                ephemeral=True,
-            )
-            return
+        added, _ = await sync_user_roles_across_guilds(interaction.user.id, keys_data)
 
         if added:
             await interaction.followup.send(
-                f"✅ Roles redeemed! Added: {', '.join(f'**{r}**' for r in added)}",
+                f"✅ Roles synced! Added: {', '.join(f'**{r}**' for r in added)}",
                 ephemeral=True,
             )
         else:
@@ -1508,12 +1587,14 @@ class DeleteKeySelect(Select):
 
         def mutator(keys):
             if key_to_delete in keys:
+                entry = keys[key_to_delete]
+                old_owner_id = entry.get("owner_id") if isinstance(entry, dict) else None
                 del keys[key_to_delete]
-                return True, True
-            return False, False
+                return True, (True, old_owner_id)
+            return False, (False, None)
 
         try:
-            deleted = await modify_keys(mutator)
+            deleted, old_owner_id = await modify_keys(mutator)
         except GitHubError as e:
             await interaction.followup.send(
                 f"❌ Error deleting key from GitHub: {e}", ephemeral=True
@@ -1522,6 +1603,8 @@ class DeleteKeySelect(Select):
 
         if deleted:
             request_keylist_refresh()
+            if old_owner_id:
+                await sync_user_roles_across_guilds(int(old_owner_id))
             await interaction.followup.send(
                 f"🗑️ Key `{key_to_delete}` successfully deleted!", ephemeral=True
             )
@@ -1679,7 +1762,7 @@ async def user_panel_command(ctx: commands.Context):
             "📜 **Get Loadstring** — Copy the official Roblox script loader\n"
             "📦 **Get File** — Download exclusive files *(Pro subscribers only)*\n"
             "🔄 **Reset HWID** — Unlink your current device HWID to switch PC/Mobile\n"
-            "🎭 **Redeem Roles** — Claim your **Standard** / **Pro** customer roles"
+            "🎭 **Redeem Roles** — Link your key and claim your **Buyer** / **Pro** roles"
         ),
         color=discord.Color.blurple(),
     )
@@ -1988,7 +2071,7 @@ async def genkey(
         await target_user.send(embed=embed)
         if target_user != ctx.author:
             await msg.edit(
-                content=f"✅ Key generated ({clean_rank} | {duration_line}) and sent via DM to {target_user.mention}!"
+                content=f"✅ Key generated ({clean_rank} | {duration_line}), linked to {target_user.mention} (roles assigned), and sent via DM!"
             )
         else:
             await msg.edit(
@@ -1996,7 +2079,7 @@ async def genkey(
             )
     except Exception:
         await msg.edit(
-            content=f"✅ Key generated: `{new_key}` ({clean_rank} | {duration_line}). Failed to send DM to {target_user.mention}, check DM settings."
+            content=f"✅ Key generated: `{new_key}` ({clean_rank} | {duration_line}) and roles assigned to {target_user.mention}. Failed to send DM, check DM settings."
         )
 
     if target_user != ctx.author:
@@ -2015,19 +2098,21 @@ async def setrank(ctx: commands.Context, key: str, rank: str):
     clean_rank = normalize_rank(rank)
 
     def mutator(keys):
-        if key in keys:
+        if key in keys and isinstance(keys[key], dict):
             keys[key]["rank"] = clean_rank
-            return True, True
-        return False, False
+            return True, (True, keys[key].get("owner_id"))
+        return False, (False, None)
 
     try:
-        updated = await modify_keys(mutator)
+        updated, owner_id = await modify_keys(mutator)
     except GitHubError as e:
         await ctx.send(f"❌ GitHub error: {e}", ephemeral=True)
         return
 
     if updated:
         request_keylist_refresh()
+        if owner_id:
+            await sync_user_roles_across_guilds(int(owner_id))
         await ctx.send(
             f"👑 Plan for key `{key}` successfully updated to **{clean_rank}**!", ephemeral=True
         )
@@ -2057,6 +2142,84 @@ async def setrank_autocomplete(interaction: discord.Interaction, current: str):
 
 
 @bot.hybrid_command(
+    name="setowner",
+    description="Link, transfer, or unlink a key to a single Discord user (auto-syncs Buyer/Pro roles)",
+)
+@app_commands.describe(
+    key="The target key",
+    member="New Discord owner (leave empty to unlink and remove Buyer/Pro roles)",
+)
+@staff_only()
+async def setowner(
+    ctx: commands.Context, key: str, member: Optional[discord.Member] = None
+):
+    await ctx.defer(ephemeral=True)
+    key = key.strip()
+
+    def mutator(keys):
+        if key not in keys or not isinstance(keys[key], dict):
+            return False, ("not_found", None)
+        entry = keys[key]
+        old_owner_id = entry.get("owner_id")
+        if member is None:
+            entry["owner_id"] = None
+            entry["owner_name"] = None
+        else:
+            entry["owner_id"] = member.id
+            entry["owner_name"] = member.name
+        return True, ("ok", old_owner_id)
+
+    try:
+        status, old_owner_id = await modify_keys(mutator)
+    except GitHubError as e:
+        await ctx.send(f"❌ GitHub error: {e}", ephemeral=True)
+        return
+
+    if status == "not_found":
+        await ctx.send(f"❌ Key `{key}` not found.", ephemeral=True)
+        return
+
+    request_keylist_refresh()
+    keys_data = await read_keys()
+
+    if old_owner_id and (member is None or int(old_owner_id) != member.id):
+        await sync_user_roles_across_guilds(int(old_owner_id), keys_data)
+
+    if member is not None:
+        await sync_user_roles_across_guilds(member.id, keys_data)
+        await ctx.send(
+            f"✅ Key `{key}` is now linked exclusively to {member.mention} (roles updated).",
+            ephemeral=True,
+        )
+    else:
+        await ctx.send(
+            f"✅ Key `{key}` unlinked (Buyer/Pro roles removed from previous owner if they had no other keys).",
+            ephemeral=True,
+        )
+
+
+@setowner.autocomplete("key")
+async def setowner_autocomplete(interaction: discord.Interaction, current: str):
+    if not is_staff_user(interaction.user):
+        return []
+    try:
+        keys_data = await read_keys(max_age=10)
+    except GitHubError:
+        return []
+
+    current = current.lower()
+    choices = []
+    for k, v in keys_data.items():
+        if current in k.lower():
+            v = v if isinstance(v, dict) else {}
+            owner = v.get("owner_name") or "Unlinked"
+            choices.append(app_commands.Choice(name=f"{k} [Owner: {owner}]"[:100], value=k))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+@bot.hybrid_command(
     name="reduceduration", description="Decrease the remaining duration of an active key"
 )
 @app_commands.describe(
@@ -2080,27 +2243,28 @@ async def reduceduration(ctx: commands.Context, key: str, reduce_by: str):
 
     def mutator(keys):
         if key not in keys:
-            return False, "not_found"
+            return False, ("not_found", None)
 
         entry = keys[key]
         if entry.get("expires_ts") is None:
-            return False, "lifetime"
+            return False, ("lifetime", None)
 
         current_ts = entry["expires_ts"]
         new_ts = current_ts - int(delta.total_seconds())
 
         now_ts = int(datetime.now(timezone.utc).timestamp())
         if new_ts <= now_ts:
+            old_owner_id = entry.get("owner_id")
             del keys[key]
-            return True, "expired"
+            return True, ("expired", old_owner_id)
 
         new_expires_at = datetime.fromtimestamp(new_ts, tz=timezone.utc)
         entry["expires_ts"] = new_ts
         entry["expires_at"] = new_expires_at.isoformat(timespec="seconds")
-        return True, new_expires_at
+        return True, (new_expires_at, None)
 
     try:
-        result = await modify_keys(mutator)
+        result, old_owner_id = await modify_keys(mutator)
     except GitHubError as e:
         await ctx.send(f"❌ GitHub error: {e}", ephemeral=True)
         return
@@ -2111,6 +2275,8 @@ async def reduceduration(ctx: commands.Context, key: str, reduce_by: str):
         await ctx.send("❌ Cannot reduce duration on a Lifetime key!", ephemeral=True)
     elif result == "expired":
         request_keylist_refresh()
+        if old_owner_id:
+            await sync_user_roles_across_guilds(int(old_owner_id))
         await ctx.send(
             f"⚠️ Duration reduced beyond remaining time. Key `{key}` has expired and been removed.",
             ephemeral=True,
@@ -2253,12 +2419,17 @@ async def deletekey(ctx: commands.Context, key: str):
 
     def mutator(keys):
         if key in keys:
+            entry = keys[key]
+            old_owner_id = entry.get("owner_id") if isinstance(entry, dict) else None
             del keys[key]
-            return True, True
-        return False, False
+            return True, (True, old_owner_id)
+        return False, (False, None)
 
-    if await modify_keys(mutator):
+    deleted, old_owner_id = await modify_keys(mutator)
+    if deleted:
         request_keylist_refresh()
+        if old_owner_id:
+            await sync_user_roles_across_guilds(int(old_owner_id))
         await ctx.send(f"🗑️ Key `{key}` successfully deleted!", ephemeral=True)
     else:
         await ctx.send(f"❌ Key `{key}` not found.", ephemeral=True)
